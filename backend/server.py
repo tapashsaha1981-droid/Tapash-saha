@@ -1872,115 +1872,236 @@ async def move_student(
 
 
 @api_router.delete("/students/{student_id}")
-async def delete_student(
-    student_id: str
-):
+async def delete_student(student_id: str):
+    """Safely delete a Tuition Manager student and their EduNotes login.
+
+    Safety rules:
+    - Resolve the EduNotes profile by saved profile ID first, validating
+      role and normalized phone; otherwise require exactly one phone match.
+    - Archive EduNotes tuition fee records before deleting the Auth user.
+    - If Supabase is unavailable, identity is ambiguous, or Auth deletion
+      fails, leave the Tuition Manager student and all payment records intact.
+    - Never delete Tuition Manager payment/order/claim history here.
+    """
     st = await db.students.find_one(
         {"id": student_id},
         {
             "_id": 0,
+            "id": 1,
             "name": 1,
-            "phone": 1
-        }
+            "phone": 1,
+            "edunotes_profile_id": 1,
+        },
     )
 
     if not st:
+        raise HTTPException(status_code=404, detail="Student not found")
+
+    supabase_url = os.environ.get("SUPABASE_URL", "").rstrip("/")
+    supabase_key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY", "").strip()
+    if not supabase_url or not supabase_key:
         raise HTTPException(
-            404,
-            "Student not found"
+            status_code=503,
+            detail="EduNotes deletion is not configured. Tuition Manager student was not deleted.",
         )
 
-    # ----------------------------------------------------
-    # Remove this student's tuition history from EduNotes
-    # ----------------------------------------------------
+    phone = _normalise_phone(st.get("phone"))
+    if not phone:
+        raise HTTPException(
+            status_code=409,
+            detail="Student has no valid phone number for safe EduNotes account matching. Nothing was deleted.",
+        )
+
+    base = f"{supabase_url}/rest/v1"
+    headers = _supabase_headers()
+    profile_id = None
+
     try:
-        supabase_url = os.environ.get(
-            "SUPABASE_URL",
-            ""
-        ).rstrip("/")
-
-        supabase_key = os.environ.get(
-            "SUPABASE_SERVICE_ROLE_KEY",
-            ""
-        ).strip()
-
-        if supabase_url and supabase_key:
-
-            phone = _normalise_phone(
-                st.get("phone")
+        # 1. Prefer the permanent mapping, but verify it belongs to this
+        # student by checking both role and normalized phone number.
+        mapped_id = str(st.get("edunotes_profile_id") or "").strip()
+        if mapped_id:
+            mapped_response = _supabase_request(
+                "GET",
+                f"{base}/profiles",
+                headers=headers,
+                params={
+                    "select": "id,phone,role",
+                    "id": f"eq.{quote(mapped_id)}",
+                    "role": "eq.student",
+                    "limit": "2",
+                },
             )
+            mapped_profiles = mapped_response.json()
+            if len(mapped_profiles) > 1:
+                raise RuntimeError("Stored EduNotes profile mapping returned multiple profiles")
+            if mapped_profiles:
+                mapped = mapped_profiles[0]
+                if _normalise_phone(mapped.get("phone")) != phone:
+                    raise RuntimeError(
+                        "Stored EduNotes profile mapping does not match the student's phone. Nothing was deleted."
+                    )
+                profile_id = mapped.get("id")
 
-            if phone:
-
-                base = f"{supabase_url}/rest/v1"
-                headers = _supabase_headers()
-
-                profile_response = _supabase_request(
+        # 2. If there is no valid stored mapping, search all student profiles
+        # in pages and accept exactly one normalized-phone match.
+        if not profile_id:
+            matches = []
+            offset = 0
+            page_size = 1000
+            while True:
+                response = _supabase_request(
                     "GET",
                     f"{base}/profiles",
-                    headers=headers,
+                    headers={**headers, "Range": f"{offset}-{offset + page_size - 1}"},
                     params={
-                        "select": "id,phone",
+                        "select": "id,phone,role",
                         "role": "eq.student",
+                        "order": "id.asc",
+                    },
+                )
+                page = response.json()
+                for profile in page:
+                    if _normalise_phone(profile.get("phone")) == phone:
+                        matches.append(profile)
+                if len(page) < page_size:
+                    break
+                offset += page_size
+
+            if len(matches) > 1:
+                raise RuntimeError(
+                    "Multiple EduNotes student accounts use this phone number. Nothing was deleted."
+                )
+            if len(matches) == 1:
+                profile_id = matches[0].get("id")
+
+        archived_count = 0
+
+        # 3. If an EduNotes account exists, archive its fee ledger before
+        # deleting the Auth account (which cascades to profiles/fee records).
+        if profile_id:
+            fee_records = []
+            offset = 0
+            page_size = 500
+            while True:
+                fee_response = _supabase_request(
+                    "GET",
+                    f"{base}/tuition_fee_records",
+                    headers={**headers, "Range": f"{offset}-{offset + page_size - 1}"},
+                    params={
+                        "select": "*",
+                        "profile_id": f"eq.{quote(str(profile_id))}",
+                        "order": "id.asc",
+                    },
+                )
+                page = fee_response.json()
+                fee_records.extend(page)
+                if len(page) < page_size:
+                    break
+                offset += page_size
+
+            if fee_records:
+                archive_collection = db.edunotes_deleted_student_fee_archive
+                operations = []
+                archived_at = datetime.now(timezone.utc).isoformat()
+                for record in fee_records:
+                    record_id = str(record.get("id") or "").strip()
+                    if not record_id:
+                        raise RuntimeError(
+                            "An EduNotes fee record has no ID; archive verification cannot be completed. Nothing was deleted."
+                        )
+                    operations.append(
+                        UpdateOne(
+                            {"archive_key": record_id},
+                            {
+                                "$setOnInsert": {
+                                    "archive_key": record_id,
+                                    "student_id": student_id,
+                                    "student_name": st.get("name"),
+                                    "student_phone": phone,
+                                    "edunotes_profile_id": str(profile_id),
+                                    "archived_at": archived_at,
+                                    "record": record,
+                                }
+                            },
+                            upsert=True,
+                        )
+                    )
+                await archive_collection.bulk_write(operations, ordered=True)
+
+                archived_count = await archive_collection.count_documents(
+                    {
+                        "archive_key": {
+                            "$in": [str(record["id"]) for record in fee_records]
+                        },
+                        "edunotes_profile_id": str(profile_id),
                     }
                 )
-
-                profiles = profile_response.json()
-
-                profile_id = None
-
-                for profile in profiles:
-                    profile_phone = _normalise_phone(
-                        profile.get("phone")
+                if archived_count != len(fee_records):
+                    raise RuntimeError(
+                        "EduNotes fee archive verification failed. The student account was not deleted."
                     )
 
-                    if profile_phone == phone:
-                        profile_id = profile.get("id")
-                        break
+            # 4. Delete the EduNotes Supabase Auth user. This also removes
+            # the linked profile and dependent rows configured with CASCADE.
+            auth_url = f"{supabase_url}/auth/v1/admin/users/{quote(str(profile_id), safe='')}"
+            auth_response = requests.delete(
+                auth_url,
+                headers=headers,
+                timeout=20,
+            )
+            if auth_response.status_code not in (200, 204):
+                raise RuntimeError(
+                    "Supabase Auth deletion failed "
+                    f"({auth_response.status_code}): {auth_response.text[:500]}"
+                )
 
-                if profile_id:
+            logger.info(
+                "Deleted EduNotes Auth account for Tuition Manager student=%s profile=%s; archived_fee_records=%s",
+                student_id,
+                profile_id,
+                archived_count,
+            )
+        else:
+            logger.info(
+                "No matching EduNotes student account found for Tuition Manager student=%s; continuing with Tuition Manager deletion",
+                student_id,
+            )
 
-                    _supabase_request(
-                        "DELETE",
-                        f"{base}/tuition_fee_records",
-                        headers=headers,
-                        params={
-                            "profile_id": (
-                                f"eq.{quote(profile_id)}"
-                            )
-                        }
-                    )
-
-                    logger.info(
-                        "Removed EduNotes tuition history "
-                        "for deleted student: %s",
-                        st["name"]
-                    )
-
-    except Exception:
+    except HTTPException:
+        raise
+    except Exception as exc:
         logger.exception(
-            "EduNotes tuition cleanup failed "
-            "for deleted student: %s",
-            st["name"]
+            "Safe EduNotes deletion failed for Tuition Manager student=%s",
+            student_id,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail=(
+                "EduNotes account deletion could not be safely completed. "
+                "The Tuition Manager student and payment history were left unchanged. "
+                f"Reason: {str(exc)[:350]}"
+            ),
         )
 
-    # ----------------------------------------------------
-    # Delete Tuition Manager student and payments
-    # ----------------------------------------------------
+    # 5. Only after the EduNotes operation succeeds, delete the Tuition
+    # Manager student document. Preserve db.payments and all Razorpay records.
+    delete_result = await db.students.delete_one({"id": student_id})
+    if delete_result.deleted_count != 1:
+        raise HTTPException(
+            status_code=409,
+            detail="EduNotes account was deleted, but the Tuition Manager student record was not found during final deletion. Please contact support before retrying.",
+        )
 
-    await db.students.delete_one(
-        {"id": student_id}
-    )
+    await log_activity(f"Deleted student: {st.get('name')}")
 
-    await db.payments.delete_many(
-        {"student_id": student_id}
-    )
-
-    await log_activity(
-        f"Deleted student: {st['name']}"
-    )
-
-    return {"ok": True}
+    return {
+        "ok": True,
+        "student_deleted": True,
+        "edunotes_account_deleted": bool(profile_id),
+        "archived_edunotes_fee_records": archived_count,
+        "tuition_manager_payment_history_preserved": True,
+    }
 
 
 
