@@ -1,5 +1,4 @@
 import React, { useMemo, useState, useEffect, useRef } from "react";
-import { useData } from "@/lib/store";
 import {
   Plus,
   Download,
@@ -56,7 +55,6 @@ export const Students = () => {
   const [moveFor, setMoveFor] = useState(null);
   const [toDelete, setToDelete] = useState(null);
 
-  // Build batch lookup once instead of repeatedly using batches.find().
   const batchById = useMemo(() => {
     const map = new Map();
 
@@ -138,11 +136,6 @@ export const Students = () => {
     }
   }, [settings]);
 
-  // Find all pending months from the student's
-  // join month up to the currently selected month.
-  //
-  // extraPayment is used immediately after saving a payment,
-  // because React state may not contain the new payment yet.
   const getPendingMonths = (
     student,
     extraPayment = null
@@ -175,8 +168,6 @@ export const Students = () => {
       ),
     ];
 
-    // Include the payment that was just saved,
-    // even if React has not updated the payments state yet.
     if (extraPayment) {
       studentPayments.push(
         extraPayment
@@ -221,8 +212,7 @@ export const Students = () => {
     return pending;
   };
 
-  // REMINDER:
-  // Always send the reminder to the parent's phone number.
+  // Always send fee reminders to the parent's phone number.
   const remind = (student, monthStats) => {
     if (!student.parent_phone) {
       return toast.error(
@@ -283,10 +273,6 @@ Thank you.
     );
   };
 
-  // MARK PAID:
-  // Automatically save the full remaining amount.
-  // Do NOT open the Record Payment screen.
-  // Do NOT show a WhatsApp popup.
   const markPaidDirectly = async (
     student,
     monthStats
@@ -331,8 +317,6 @@ Thank you.
     }
   };
 
-  // Used when marking a payment from History,
-  // where the user may still want the payment modal.
   const confirmPayment = async (
     payload
   ) => {
@@ -358,8 +342,6 @@ Thank you.
     }
   };
 
-  // Separate Payment Confirmation button
-  // Uses the parent's phone number.
   const sendPaymentConfirmation = (
     student,
     monthStats
@@ -381,8 +363,6 @@ Thank you.
       );
     }
 
-    // Here the payment already exists in state,
-    // so getPendingMonths() automatically sees it.
     const pendingMonths =
       getPendingMonths(student);
 
@@ -456,7 +436,6 @@ Thank you.
     );
   };
 
-  // SYNC THIS STUDENT'S COMPLETE FEE HISTORY TO EDUNOTES
   const syncStudentToEdunotes = async (student) => {
     try {
       await syncEdunotesFees(student.id);
@@ -476,9 +455,7 @@ Thank you.
     }
   };
 
-  // SYNC ALL STUDENTS IN THE SELECTED BATCH TO EDUNOTES
-  // Starts the server-side background job. The browser no longer
-  // has to keep a long-running request alive.
+  // Start background synchronization for the selected batch.
   const syncSelectedBatchToEdunotes = async () => {
     if (!activeBatch) {
       return toast.error("Please select a batch first");
@@ -535,9 +512,8 @@ Thank you.
     }
   };
 
-  // Monitor the server-side background synchronization job.
-  // This short request is safe to repeat and does not hold the
-  // original long-running sync request open.
+  // Monitor background synchronization.
+  // FIX: completed_with_errors is now treated as a terminal status.
   useEffect(() => {
     if (!syncJobId) {
       return;
@@ -548,7 +524,6 @@ Thank you.
 
     const checkStatus = async () => {
       try {
-        const { api } = await import("@/lib/api");
         const result =
           await api.getEdunotesBatchSyncStatus(syncJobId);
 
@@ -560,56 +535,87 @@ Thank you.
           result?.status || ""
         ).toLowerCase();
 
-        if (
+        const isCompleted =
           status === "completed" ||
-          status === "complete" ||
-          status === "failed"
+          status === "complete";
+
+        const isPartialFailure =
+          status === "completed_with_errors";
+
+        const isFailed =
+          status === "failed";
+
+        if (
+          isCompleted ||
+          isPartialFailure ||
+          isFailed
         ) {
           setSyncingBatch(false);
           setSyncJobId(null);
 
-          if (status === "completed" || status === "complete") {
-            const failed = Number(result?.failed || 0);
-            const synced = Number(result?.synced || 0);
+          const synced = Number(
+            result?.synced ??
+            result?.result?.synced ??
+            0
+          );
 
-            if (failed > 0) {
-              toast.warning(
-                `Batch sync completed: ${synced} synced, ${failed} failed`,
-                {
-                  duration: Infinity,
-                }
-              );
+          const failed = Number(
+            result?.failed ??
+            result?.result?.failed ??
+            0
+          );
 
-              const failedNames = (
-                result?.failures || []
-              )
-                .map((item) => item.student_name)
-                .filter(Boolean);
+          const failures =
+            result?.failures ||
+            result?.result?.failures ||
+            [];
 
-              if (failedNames.length) {
-                toast.error(
-                  `Failed students: ${failedNames.join(", ")}`,
-                  {
-                    duration: Infinity,
-                  }
-                );
+          if (isPartialFailure || failed > 0) {
+            toast.warning(
+              `Batch sync completed with errors: ${synced} synced, ${failed} failed.`,
+              {
+                duration: Infinity,
               }
-            } else {
-              toast.success(
-                `Batch sync completed: ${synced} students synced successfully`,
+            );
+
+            const failedNames = failures
+              .map((item) =>
+                item.student_name ||
+                item.name ||
+                item.student_id
+              )
+              .filter(Boolean);
+
+            if (failedNames.length) {
+              toast.error(
+                `Failed students: ${failedNames.join(", ")}`,
                 {
                   duration: Infinity,
                 }
               );
             }
-          } else {
+
+            return;
+          }
+
+          if (isFailed) {
             toast.error(
-              "Batch EduNotes synchronization failed",
+              result?.error ||
+              "Batch EduNotes synchronization failed.",
               {
                 duration: Infinity,
               }
             );
+
+            return;
           }
+
+          toast.success(
+            `Batch sync completed: ${synced} students synced successfully.`,
+            {
+              duration: Infinity,
+            }
+          );
 
           return;
         }
@@ -622,8 +628,6 @@ Thank you.
             error
           );
 
-          // Keep checking. A temporary browser/network failure
-          // must not cancel the server-side synchronization job.
           timer = window.setTimeout(checkStatus, 5000);
         }
       }
@@ -633,6 +637,7 @@ Thank you.
 
     return () => {
       stopped = true;
+
       if (timer) {
         window.clearTimeout(timer);
       }
@@ -784,8 +789,6 @@ Thank you.
     input.accept = ".csv,text/csv,application/vnd.ms-excel";
     input.style.display = "none";
 
-    // Keep the input attached to the document. This is more reliable on
-    // iPad/iOS when the file picker is opened programmatically.
     document.body.appendChild(input);
 
     input.onchange = async (event) => {
@@ -948,7 +951,6 @@ Thank you.
     ];
 
     list.forEach(({ s, st }) => {
-      // Fast Map lookup instead of batches.find().
       const b = batchById.get(s.batch_id);
 
       rows.push([
@@ -1108,8 +1110,6 @@ Thank you.
               setFormOpen(true);
             }}
 
-            // IMPORTANT:
-            // Mark Paid now saves directly.
             onMarkPaid={() =>
               markPaidDirectly(s, st)
             }
@@ -1122,8 +1122,6 @@ Thank you.
               remind(s, st)
             }
 
-            // Separate Payment Confirmation button.
-            // This sends to the parent's phone.
             onPaymentConfirmation={() =>
               sendPaymentConfirmation(
                 s,
