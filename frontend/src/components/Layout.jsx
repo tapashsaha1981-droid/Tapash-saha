@@ -1,3 +1,4 @@
+
 import React from "react";
 import {
   GraduationCap,
@@ -13,8 +14,11 @@ import {
   LogOut,
   RefreshCw,
   CreditCard,
+  AlertCircle,
+  CheckCircle,
 } from "lucide-react";
 import { NavLink, useLocation } from "react-router-dom";
+import { toast } from "sonner";
 import { useData } from "@/lib/store";
 import { cn } from "@/lib/utils";
 
@@ -28,9 +32,26 @@ export const Layout = ({ children }) => {
     doRedo,
     refresh,
     refreshing,
+    refreshError,
   } = useData();
 
   const loc = useLocation();
+
+  const handleRefresh = async () => {
+    if (refreshing) return;
+
+    try {
+      const result = await refresh();
+
+      if (result?.success) {
+        toast.success("All data refreshed successfully.");
+      }
+    } catch (error) {
+      toast.error(
+        error?.message || "Refresh failed. Please try again."
+      );
+    }
+  };
 
   const handleLogout = () => {
     const confirmed = window.confirm(
@@ -152,7 +173,7 @@ export const Layout = ({ children }) => {
             {/* Refresh */}
             <button
               data-testid="refresh-btn"
-              onClick={refresh}
+              onClick={handleRefresh}
               disabled={refreshing}
               className="btn-press h-10 w-10 rounded-xl bg-white border border-slate-200 flex items-center justify-center disabled:opacity-40 hover:bg-slate-50"
               aria-label={refreshing ? "Refreshing" : "Refresh data"}
@@ -178,6 +199,35 @@ export const Layout = ({ children }) => {
           </div>
         </div>
       </header>
+
+      {/* Refresh error notice */}
+      {refreshError && (
+        <div
+          className="max-w-7xl mx-auto px-4 sm:px-6 pt-4"
+          role="alert"
+          aria-live="assertive"
+        >
+          <div className="rounded-xl border border-rose-200 bg-rose-50 p-3 flex flex-col sm:flex-row sm:items-center gap-3">
+            <div className="flex items-start gap-2 flex-1">
+              <AlertCircle
+                size={20}
+                className="text-rose-600 shrink-0 mt-0.5"
+              />
+              <p className="text-sm font-medium text-rose-800">
+                {refreshError}
+              </p>
+            </div>
+
+            <button
+              onClick={handleRefresh}
+              disabled={refreshing}
+              className="shrink-0 rounded-lg bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+            >
+              {refreshing ? "Retrying..." : "Retry Refresh"}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Main */}
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6">
