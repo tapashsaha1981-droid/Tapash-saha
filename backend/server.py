@@ -1294,13 +1294,33 @@ async def _run_batch_sync_job(
     try:
         result = await sync_batch_edunotes_fees(batch_id)
 
+        completed_at = datetime.now(timezone.utc).isoformat()
+        failed_count = int((result or {}).get("failed") or 0)
+        total_count = int((result or {}).get("total") or 0)
+        synced_count = int((result or {}).get("synced") or 0)
+
+        # A batch with individual student failures is NOT a clean success.
+        final_status = (
+            "completed_with_errors" if failed_count > 0 else "completed"
+        )
+
         await db.sync_jobs.update_one(
             {"id": job_id},
             {
                 "$set": {
-                    "status": "completed",
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
+                    "status": final_status,
+                    "completed_at": completed_at,
+                    "updated_at": completed_at,
+                    "total": total_count,
+                    "synced": synced_count,
+                    "failed": failed_count,
+                    "failures": (result or {}).get("failures", []),
                     "result": result,
+                    "error": (
+                        f"{failed_count} of {total_count} students failed to synchronize."
+                        if failed_count > 0 else None
+                    ),
+                    "dismissed": False,
                 }
             },
         )
@@ -1312,13 +1332,16 @@ async def _run_batch_sync_job(
             batch_id,
         )
 
+        failed_at = datetime.now(timezone.utc).isoformat()
         await db.sync_jobs.update_one(
             {"id": job_id},
             {
                 "$set": {
                     "status": "failed",
-                    "completed_at": datetime.now(timezone.utc).isoformat(),
-                    "error": str(exc),
+                    "completed_at": failed_at,
+                    "updated_at": failed_at,
+                    "error": str(exc)[:1000],
+                    "dismissed": False,
                 }
             },
         )
@@ -1380,7 +1403,10 @@ async def start_background_batch_sync(
             "batch_id": batch_id,
             "batch_name": batch.get("name"),
             "status": "queued",
+            "dismissed": False,
             "created_at": datetime.now(timezone.utc).isoformat(),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "error": None,
         }
     )
 
@@ -1416,6 +1442,118 @@ async def get_background_batch_sync_status(
         )
 
     return job
+
+
+@api_router.get("/students/batch-sync/jobs")
+async def list_background_batch_sync_jobs():
+    """
+    Return queued/running and unresolved failed/partially-failed batch jobs.
+    Successful completed jobs are omitted from the notification feed.
+    """
+    return await db.sync_jobs.find(
+        {
+            "status": {
+                "$in": [
+                    "queued",
+                    "running",
+                    "failed",
+                    "completed_with_errors",
+                ]
+            },
+            "dismissed": {"$ne": True},
+        },
+        {"_id": 0},
+    ).sort("created_at", -1).to_list(200)
+
+
+@api_router.post("/students/batch-sync/jobs/{job_id}/retry")
+async def retry_background_batch_sync_job(
+    job_id: str,
+    background_tasks: BackgroundTasks,
+):
+    job = await db.sync_jobs.find_one(
+        {"id": job_id},
+        {"_id": 0},
+    )
+    if not job:
+        raise HTTPException(404, "Batch synchronization job not found")
+
+    if job.get("status") in {"queued", "running"}:
+        raise HTTPException(409, "This batch synchronization is already active")
+
+    batch_id = job.get("batch_id")
+    if not batch_id:
+        raise HTTPException(400, "Batch ID is missing from this synchronization job")
+
+    batch = await db.batches.find_one(
+        {"id": batch_id},
+        {"_id": 0, "id": 1, "name": 1},
+    )
+    if not batch:
+        raise HTTPException(404, "The original batch no longer exists")
+
+    active = await db.sync_jobs.find_one(
+        {
+            "batch_id": batch_id,
+            "status": {"$in": ["queued", "running"]},
+            "id": {"$ne": job_id},
+        },
+        {"_id": 0, "id": 1},
+    )
+    if active:
+        raise HTTPException(409, "Another synchronization is already running for this batch")
+
+    now = datetime.now(timezone.utc).isoformat()
+    await db.sync_jobs.update_one(
+        {"id": job_id},
+        {
+            "$set": {
+                "status": "queued",
+                "dismissed": False,
+                "error": None,
+                "result": None,
+                "failures": [],
+                "failed": 0,
+                "synced": 0,
+                "updated_at": now,
+                "retry_started_at": now,
+            },
+            "$unset": {
+                "completed_at": "",
+            },
+        },
+    )
+
+    background_tasks.add_task(
+        _run_batch_sync_job,
+        job_id,
+        batch_id,
+    )
+    return {
+        "ok": True,
+        "job_id": job_id,
+        "batch_id": batch_id,
+        "status": "queued",
+    }
+
+
+@api_router.post("/students/batch-sync/jobs/{job_id}/dismiss")
+async def dismiss_background_batch_sync_job(job_id: str):
+    result = await db.sync_jobs.update_one(
+        {
+            "id": job_id,
+            "status": {"$in": ["failed", "completed_with_errors"]},
+        },
+        {
+            "$set": {
+                "dismissed": True,
+                "dismissed_at": datetime.now(timezone.utc).isoformat(),
+            }
+        },
+    )
+    if result.matched_count == 0:
+        raise HTTPException(404, "Unresolved failed batch notification not found")
+    return {"ok": True, "status": "dismissed", "job_id": job_id}
 
 
 @api_router.post("/students/batch/{batch_id}/sync-edunotes-fees")
@@ -3570,8 +3708,11 @@ async def create_payment(
         )
 
     # Queue EduNotes synchronization after the payment has been safely saved.
-    # The durable MongoDB job record lets the dashboard show failures until dismissed.
+    # If queue creation fails, return a warning to the frontend without undoing
+    # the payment. If a job record was created before scheduling failed, mark it
+    # failed so the dashboard can still display and retry it.
     sync_job_id = None
+    sync_queue_error = None
     try:
         sync_job_id = str(uuid.uuid4())
         created_at = datetime.now(timezone.utc).isoformat()
@@ -3588,10 +3729,43 @@ async def create_payment(
             "error": None,
         })
         background_tasks.add_task(
-            run_payment_sync_job, sync_job_id, payment.student_id, payment.month
+            run_payment_sync_job,
+            sync_job_id,
+            payment.student_id,
+            payment.month,
         )
-    except Exception:
-        logger.exception("Could not queue EduNotes sync for saved payment_id=%s", payment.id)
+    except Exception as exc:
+        sync_queue_error = (
+            "Payment was saved, but EduNotes background synchronization "
+            "could not be queued: " + str(exc)[:500]
+        )
+        logger.exception(
+            "Could not queue EduNotes sync for saved payment_id=%s",
+            payment.id,
+        )
+
+        # Preserve a visible failed job if MongoDB accepted the insert but
+        # scheduling the background task failed afterwards.
+        if sync_job_id:
+            try:
+                failed_at = datetime.now(timezone.utc).isoformat()
+                await db.payment_sync_jobs.update_one(
+                    {"id": sync_job_id},
+                    {
+                        "$set": {
+                            "status": "failed",
+                            "error": sync_queue_error,
+                            "failed_at": failed_at,
+                            "updated_at": failed_at,
+                            "dismissed": False,
+                        }
+                    },
+                )
+            except Exception:
+                logger.exception(
+                    "Could not persist payment sync queue failure for job_id=%s",
+                    sync_job_id,
+                )
 
     # WhatsApp confirmation is best-effort and only runs after the
     # payment record has been inserted successfully. Configure an
@@ -3623,6 +3797,7 @@ async def create_payment(
     # Extra field is additive; existing payment fields and records are unchanged.
     response = payment.model_dump()
     response["sync_job_id"] = sync_job_id
+    response["sync_queue_error"] = sync_queue_error
     return response
 
 
