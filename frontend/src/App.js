@@ -1,4 +1,3 @@
-
 import React, {
   useEffect,
   useState,
@@ -143,20 +142,39 @@ const ErrorScreen = ({ onRetry }) => (
 
 /*
  * PERSISTENT BACKGROUND SYNC NOTICES
+ * Monitors both payment-level and batch-level EduNotes sync jobs globally.
  * Failed notices remain until manually closed.
  */
 const PaymentSyncNotices = () => {
-  const [jobs, setJobs] = useState([]);
+  const [paymentJobs, setPaymentJobs] = useState([]);
+  const [batchJobs, setBatchJobs] = useState([]);
   const [busy, setBusy] = useState({});
 
   const refreshJobs = async () => {
-    try {
-      const result = await api.listPaymentSyncJobs();
-      setJobs(Array.isArray(result) ? result : []);
-    } catch (error) {
+    const [paymentResult, batchResult] = await Promise.allSettled([
+      api.listPaymentSyncJobs(),
+      api.listEdunotesBatchSyncJobs(),
+    ]);
+
+    if (paymentResult.status === "fulfilled") {
+      setPaymentJobs(
+        Array.isArray(paymentResult.value) ? paymentResult.value : []
+      );
+    } else {
       console.warn(
         "Could not refresh payment sync notices",
-        error
+        paymentResult.reason
+      );
+    }
+
+    if (batchResult.status === "fulfilled") {
+      setBatchJobs(
+        Array.isArray(batchResult.value) ? batchResult.value : []
+      );
+    } else {
+      console.warn(
+        "Could not refresh batch sync notices",
+        batchResult.reason
       );
     }
   };
@@ -164,134 +182,185 @@ const PaymentSyncNotices = () => {
   useEffect(() => {
     refreshJobs();
 
-    const timer = window.setInterval(
-      refreshJobs,
-      8000
-    );
+    const timer = window.setInterval(refreshJobs, 8000);
 
-    return () => window.clearInterval(timer);
+    const handleFocus = () => refreshJobs();
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") refreshJobs();
+    };
+
+    window.addEventListener("focus", handleFocus);
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", handleFocus);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
   }, []);
 
-  const retry = async (jobId) => {
-    setBusy((old) => ({
-      ...old,
-      [jobId]: true,
-    }));
+  const setJobBusy = (key, value) => {
+    setBusy((old) => ({ ...old, [key]: value }));
+  };
+
+  const retry = async (job, type) => {
+    const key = `${type}:${job.id}`;
+    setJobBusy(key, true);
 
     try {
-      await api.retryPaymentSyncJob(jobId);
+      if (type === "batch") {
+        await api.retryEdunotesBatchSyncJob(job.id);
+      } else {
+        await api.retryPaymentSyncJob(job.id);
+      }
       await refreshJobs();
     } catch (error) {
       window.alert(
         error?.response?.data?.detail ||
-        "Could not retry sync. Please try again."
+        error?.message ||
+        "Could not retry synchronization. Please try again."
       );
     } finally {
-      setBusy((old) => ({
-        ...old,
-        [jobId]: false,
-      }));
+      setJobBusy(key, false);
     }
   };
 
-  const dismiss = async (jobId) => {
-    setBusy((old) => ({
-      ...old,
-      [jobId]: true,
-    }));
+  const dismiss = async (job, type) => {
+    const key = `${type}:${job.id}`;
+    setJobBusy(key, true);
 
     try {
-      await api.dismissPaymentSyncJob(jobId);
+      if (type === "batch") {
+        await api.dismissEdunotesBatchSyncJob(job.id);
+      } else {
+        await api.dismissPaymentSyncJob(job.id);
+      }
       await refreshJobs();
     } catch (error) {
       window.alert(
         error?.response?.data?.detail ||
+        error?.message ||
         "Could not close this notice. Please try again."
       );
     } finally {
-      setBusy((old) => ({
-        ...old,
-        [jobId]: false,
-      }));
+      setJobBusy(key, false);
     }
   };
 
-  const failures = jobs.filter(
-    (job) => job.status === "failed"
+  const allJobs = [
+    ...paymentJobs.map((job) => ({ ...job, _syncType: "payment" })),
+    ...batchJobs.map((job) => ({ ...job, _syncType: "batch" })),
+  ];
+
+  const failures = allJobs.filter((job) =>
+    ["failed", "completed_with_errors"].includes(job.status)
   );
 
-  const active = jobs.filter(
-    (job) =>
-      job.status === "pending" ||
-      job.status === "processing"
+  const active = allJobs.filter((job) =>
+    ["pending", "queued", "processing", "running"].includes(job.status)
   );
 
-  if (!failures.length && !active.length) {
-    return null;
-  }
+  if (!failures.length && !active.length) return null;
 
   return (
     <div
-      className="fixed z-[100] bottom-4 right-4 left-4 md:left-auto md:w-[420px] space-y-3"
+      className="fixed z-[100] bottom-4 right-4 left-4 md:left-auto md:w-[420px] max-h-[75vh] overflow-y-auto space-y-3"
       aria-live="polite"
     >
-      {failures.map((job) => (
-        <div
-          key={job.id}
-          className="rounded-2xl border-2 border-rose-300 bg-white p-4 shadow-2xl"
-        >
-          <div className="flex items-start justify-between gap-3">
-            <div>
-              <div className="font-bold text-rose-700">
-                EduNotes Sync Failed
+      {failures.map((job) => {
+        const type = job._syncType;
+        const key = `${type}:${job.id}`;
+        const failureItems = Array.isArray(job.failures)
+          ? job.failures
+          : [];
+
+        return (
+          <div
+            key={key}
+            className="rounded-2xl border-2 border-rose-300 bg-white p-4 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <div className="font-bold text-rose-700">
+                  {type === "batch"
+                    ? "EduNotes Batch Synchronisation Failed"
+                    : "EduNotes Payment Sync Failed"}
+                </div>
+
+                <div className="mt-1 text-sm text-slate-700">
+                  {job.student_name
+                    ? `${job.student_name}: `
+                    : job.batch_name
+                      ? `Batch: ${job.batch_name}. `
+                      : ""}
+                  {type === "batch"
+                    ? "Some students could not be synchronised."
+                    : "The Tuition Manager payment was saved, but EduNotes could not be synchronised."}
+                </div>
               </div>
 
-              <div className="mt-1 text-sm text-slate-700">
-                {job.student_name
-                  ? `${job.student_name}: `
-                  : ""}
-                The Tuition Manager payment was saved,
-                but EduNotes could not be synchronised.
-              </div>
+              <span className="rounded-full bg-rose-100 px-2 py-1 text-xs font-bold text-rose-700">
+                {job.status === "completed_with_errors"
+                  ? "PARTIAL FAILURE"
+                  : "FAILED"}
+              </span>
             </div>
 
-            <span className="rounded-full bg-rose-100 px-2 py-1 text-xs font-bold text-rose-700">
-              FAILED
-            </span>
-          </div>
+            <div className="mt-2 text-xs text-slate-500">
+              {type === "batch" ? (
+                <>
+                  Batch: {job.batch_name || "—"} ·{" "}
+                  Synced: {job.synced ?? 0} · Failed: {job.failed ?? failureItems.length}
+                </>
+              ) : (
+                <>Month: {job.month || "—"}</>
+              )}
+              {" · "}
+              {job.completed_at || job.failed_at || job.updated_at
+                ? new Date(
+                    job.completed_at || job.failed_at || job.updated_at
+                  ).toLocaleString()
+                : "Time unavailable"}
+            </div>
 
-          <div className="mt-2 text-xs text-slate-500">
-            Month: {job.month || "—"} ·{" "}
-            {job.failed_at
-              ? new Date(job.failed_at).toLocaleString()
-              : "Time unavailable"}
-          </div>
+            <div className="mt-2 rounded-lg bg-rose-50 p-2 text-sm text-rose-800 break-words">
+              {job.error || "Unknown synchronisation error"}
+            </div>
 
-          <div className="mt-2 rounded-lg bg-rose-50 p-2 text-sm text-rose-800 break-words">
-            {job.error || "Unknown synchronisation error"}
-          </div>
+            {failureItems.length > 0 && (
+              <div className="mt-2 max-h-36 overflow-y-auto rounded-lg border border-rose-100 p-2 text-xs text-slate-700 space-y-1">
+                {failureItems.slice(0, 30).map((failure, index) => (
+                  <div key={`${failure.student_id || failure.student_name || "failure"}-${index}`}>
+                    <strong>{failure.student_name || failure.name || failure.student_id || "Student"}:</strong>{" "}
+                    {failure.error || failure.reason || "Synchronisation failed"}
+                  </div>
+                ))}
+                {failureItems.length > 30 && (
+                  <div>And {failureItems.length - 30} more failed records.</div>
+                )}
+              </div>
+            )}
 
-          <div className="mt-3 flex gap-2">
-            <button
-              disabled={!!busy[job.id]}
-              onClick={() => retry(job.id)}
-              className="flex-1 rounded-xl bg-indigo-600 px-3 py-2 text-sm font-semibold text-white disabled:opacity-50"
-            >
-              {busy[job.id]
-                ? "Please wait…"
-                : "Retry Sync"}
-            </button>
+            <div className="mt-3 flex gap-2">
+              <button
+                disabled={!!busy[key]}
+                onClick={() => retry(job, type)}
+                className="flex-1 rounded-xl bg-indigo-600 px-3 py-2 text-sm font-semibold text-white disabled:opacity-50"
+              >
+                {busy[key] ? "Please wait…" : "Retry Sync"}
+              </button>
 
-            <button
-              disabled={!!busy[job.id]}
-              onClick={() => dismiss(job.id)}
-              className="rounded-xl border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700 disabled:opacity-50"
-            >
-              Close
-            </button>
+              <button
+                disabled={!!busy[key]}
+                onClick={() => dismiss(job, type)}
+                className="rounded-xl border border-slate-300 px-3 py-2 text-sm font-semibold text-slate-700 disabled:opacity-50"
+              >
+                Close
+              </button>
+            </div>
           </div>
-        </div>
-      ))}
+        );
+      })}
 
       {active.length > 0 && (
         <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900 shadow-lg">
