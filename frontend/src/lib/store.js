@@ -24,34 +24,89 @@ export const DataProvider = ({ children }) => {
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState(null);
 
-  // Refresh-only state
   const [refreshing, setRefreshing] = useState(false);
+  const [refreshError, setRefreshError] = useState(null);
   const refreshPromiseRef = useRef(null);
 
   const refresh = useCallback(async () => {
-    // Prevent duplicate simultaneous refresh requests
     if (refreshPromiseRef.current) {
       return refreshPromiseRef.current;
     }
 
     setRefreshing(true);
+    setRefreshError(null);
 
     const request = (async () => {
-      const [b, s, p, e, st, ac] = await Promise.all([
-        api.listBatches(),
-        api.listStudents(),
-        api.listPayments(),
-        api.listEvents(),
-        api.getSettings(),
-        api.listActivities(),
-      ]);
+      const tasks = [
+        {
+          name: "Batches",
+          load: () => api.listBatches(),
+          save: setBatches,
+        },
+        {
+          name: "Students",
+          load: () => api.listStudents(),
+          save: setStudents,
+        },
+        {
+          name: "Payments",
+          load: () => api.listPayments(),
+          save: setPayments,
+        },
+        {
+          name: "Events",
+          load: () => api.listEvents(),
+          save: setEvents,
+        },
+        {
+          name: "Settings",
+          load: () => api.getSettings(),
+          save: setSettings,
+        },
+        {
+          name: "Activities",
+          load: () => api.listActivities(),
+          save: setActivities,
+        },
+      ];
 
-      setBatches(b);
-      setStudents(s);
-      setPayments(p);
-      setEvents(e);
-      setSettings(st);
-      setActivities(ac);
+      const results = await Promise.allSettled(
+        tasks.map((task) => task.load())
+      );
+
+      const failed = [];
+
+      results.forEach((result, index) => {
+        const task = tasks[index];
+
+        if (result.status === "fulfilled") {
+          task.save(result.value);
+        } else {
+          failed.push(task.name);
+          console.error(
+            `Could not refresh ${task.name}:`,
+            result.reason
+          );
+        }
+      });
+
+      if (failed.length > 0) {
+        const message =
+          `Refresh incomplete. Could not update: ${failed.join(", ")}. Please try again.`;
+
+        setRefreshError(message);
+
+        const error = new Error(message);
+        error.failedSections = failed;
+        throw error;
+      }
+
+      setRefreshError(null);
+
+      return {
+        success: true,
+        refreshed: tasks.map((task) => task.name),
+      };
     })();
 
     refreshPromiseRef.current = request;
@@ -62,15 +117,7 @@ export const DataProvider = ({ children }) => {
       refreshPromiseRef.current = null;
       setRefreshing(false);
     }
-  }, [
-    api,
-    setBatches,
-    setStudents,
-    setPayments,
-    setEvents,
-    setSettings,
-    setActivities,
-  ]);
+  }, []);
 
   // Initial loading with one automatic retry
   const retryLoad = useCallback(async () => {
@@ -78,32 +125,25 @@ export const DataProvider = ({ children }) => {
     setLoadError(null);
 
     try {
-      // First attempt
       try {
         await refresh();
       } catch (firstError) {
-        if (process.env.NODE_ENV === "development") {
-          console.warn(
-            "Initial data load failed; retrying once.",
-            firstError
-          );
-        }
+        console.warn(
+          "Initial data load failed; retrying once.",
+          firstError
+        );
 
-        // Wait 1.2 seconds before retrying
         await new Promise((resolve) =>
           setTimeout(resolve, 1200)
         );
 
-        // Second attempt
         await refresh();
       }
     } catch (err) {
-      if (process.env.NODE_ENV === "development") {
-        console.error(
-          "Initial data load failed after automatic retry",
-          err
-        );
-      }
+      console.error(
+        "Initial data load failed after automatic retry:",
+        err
+      );
 
       setLoadError(err);
     } finally {
@@ -128,7 +168,7 @@ export const DataProvider = ({ children }) => {
     const res = await api.updateSettings(data);
     await refresh();
     return res;
-  }, [refresh, api]);
+  }, [refresh]);
 
   const ops = useOperations({
     batches,
@@ -151,6 +191,7 @@ export const DataProvider = ({ children }) => {
     loading,
     loadError,
     refreshing,
+    refreshError,
     retryLoad,
     refresh,
     saveSettings,
@@ -169,6 +210,7 @@ export const DataProvider = ({ children }) => {
     loading,
     loadError,
     refreshing,
+    refreshError,
     retryLoad,
     refresh,
     saveSettings,
