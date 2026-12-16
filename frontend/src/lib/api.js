@@ -1,4 +1,3 @@
-
 import axios from "axios";
 
 const BACKEND_URL =
@@ -125,7 +124,29 @@ export const api = {
   // Check the status of a background EduNotes batch sync
   getEdunotesBatchSyncStatus: (jobId) =>
     client
-      .get(`/students/batch-sync/jobs/${jobId}`)
+      .get(`/students/batch-sync/jobs/${encodeURIComponent(jobId)}`)
+      .then((r) => r.data),
+
+  // List all unresolved EduNotes batch sync jobs
+  listEdunotesBatchSyncJobs: () =>
+    client
+      .get("/students/batch-sync/jobs")
+      .then((r) => r.data),
+
+  // Retry a failed or partially failed batch sync
+  retryEdunotesBatchSyncJob: (jobId) =>
+    client
+      .post(
+        `/students/batch-sync/jobs/${encodeURIComponent(jobId)}/retry`
+      )
+      .then((r) => r.data),
+
+  // Dismiss a failed or partially failed batch sync notification
+  dismissEdunotesBatchSyncJob: (jobId) =>
+    client
+      .post(
+        `/students/batch-sync/jobs/${encodeURIComponent(jobId)}/dismiss`
+      )
       .then((r) => r.data),
 
   // Payments
