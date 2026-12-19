@@ -4434,6 +4434,7 @@ async def whatsapp_status():
             _whatsapp_env("WHATSAPP_API_VERSION"),
         ]),
         "template_configured": bool(_whatsapp_env("WHATSAPP_FEE_TEMPLATE_NAME")),
+        "pending_fee_template_configured": bool(_whatsapp_env("WHATSAPP_PENDING_FEE_TEMPLATE_NAME")),
         "payment_template_configured": bool(_whatsapp_env("WHATSAPP_PAYMENT_TEMPLATE_NAME")),
         "automatic_reminders_enabled": bool(_whatsapp_env("WHATSAPP_FEE_TEMPLATE_NAME")),
         "webhook_verify_token_configured": bool(_whatsapp_env("WHATSAPP_VERIFY_TOKEN")),
@@ -4458,12 +4459,27 @@ async def whatsapp_send_fee_reminders(data: WhatsAppFeeReminderRequest):
         raise HTTPException(status_code=422, detail="Maximum 200 students per request")
 
     configured_template = _whatsapp_env("WHATSAPP_FEE_TEMPLATE_NAME")
+    pending_template = _whatsapp_env("WHATSAPP_PENDING_FEE_TEMPLATE_NAME")
     requested_template = (data.template_name or "").strip()
-    if requested_template and requested_template != "pending_fee_strict":
+
+    # Keep the regular reminder unchanged. The strict template is selected
+    # only when the frontend explicitly requests pending_fee_strict.
+    if requested_template == "pending_fee_strict":
+        template = pending_template
+        if not template:
+            raise HTTPException(
+                status_code=503,
+                detail="WHATSAPP_PENDING_FEE_TEMPLATE_NAME is not configured",
+            )
+    elif requested_template:
         raise HTTPException(status_code=422, detail="Unsupported fee reminder template")
-    template = requested_template or configured_template
-    if not template:
-        raise HTTPException(status_code=503, detail="WHATSAPP_FEE_TEMPLATE_NAME is not configured")
+    else:
+        template = configured_template
+        if not template:
+            raise HTTPException(
+                status_code=503,
+                detail="WHATSAPP_FEE_TEMPLATE_NAME is not configured",
+            )
 
     current_month = datetime.now(timezone.utc).strftime("%Y-%m")
     semaphore = asyncio.Semaphore(8)
@@ -4519,6 +4535,14 @@ async def whatsapp_send_fee_reminders(data: WhatsAppFeeReminderRequest):
 
                 if total_due <= 0:
                     return "skipped", {"student_id": sid, "reason": "no_outstanding_balance"}
+
+                # Enforce the strict-reminder eligibility on the server too:
+                # only students with at least two unpaid months can receive it.
+                if requested_template == "pending_fee_strict" and len(outstanding_months) < 2:
+                    return "skipped", {
+                        "student_id": sid,
+                        "reason": "fewer_than_two_pending_months",
+                    }
 
                 # Run blocking requests.post off the event loop so concurrent sends can progress.
                 message_id = await asyncio.to_thread(
