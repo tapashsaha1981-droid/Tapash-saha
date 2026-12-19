@@ -1,3 +1,4 @@
+
 import axios from "axios";
 
 const BACKEND_URL =
@@ -55,14 +56,21 @@ export const api = {
       })
       .then((r) => r.data),
 
-  // WhatsApp: send fee reminders with an optional custom timeout
-  sendWhatsAppFeeReminders: (month, studentIds, timeout = 20000) =>
+  // WhatsApp: send fee reminders
+  // Optional templateName keeps existing calls unchanged.
+  sendWhatsAppFeeReminders: (
+    month,
+    studentIds,
+    timeout = 20000,
+    templateName = null
+  ) =>
     client
       .post(
         "/whatsapp/send-fee-reminders",
         {
           month,
           student_ids: studentIds.map((id) => String(id)),
+          ...(templateName ? { template_name: templateName } : {}),
         },
         { timeout }
       )
