@@ -4444,6 +4444,7 @@ async def whatsapp_status():
 class WhatsAppFeeReminderRequest(BaseModel):
     month: str
     student_ids: List[str] = Field(default_factory=list)
+    template_name: Optional[str] = None
 
 
 @whatsapp_router.post("/send-fee-reminders")
@@ -4456,7 +4457,11 @@ async def whatsapp_send_fee_reminders(data: WhatsAppFeeReminderRequest):
     if len(data.student_ids) > 200:
         raise HTTPException(status_code=422, detail="Maximum 200 students per request")
 
-    template = _whatsapp_env("WHATSAPP_FEE_TEMPLATE_NAME")
+    configured_template = _whatsapp_env("WHATSAPP_FEE_TEMPLATE_NAME")
+    requested_template = (data.template_name or "").strip()
+    if requested_template and requested_template != "pending_fee_strict":
+        raise HTTPException(status_code=422, detail="Unsupported fee reminder template")
+    template = requested_template or configured_template
     if not template:
         raise HTTPException(status_code=503, detail="WHATSAPP_FEE_TEMPLATE_NAME is not configured")
 
